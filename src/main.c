@@ -58,6 +58,8 @@ static int check_signal(int signum)
     case SIGHUP:
         ogs_info("SIGHUP received");
         ogs_log_cycle();
+        if (ogs_app_reload_logger() != OGS_OK)
+            ogs_error("Failed to reload logger configuration");
 
         break;
     case SIGUSR1:
@@ -232,4 +234,3 @@ int main(int argc, const char *const argv[])
 
     return OGS_OK;
 }
-

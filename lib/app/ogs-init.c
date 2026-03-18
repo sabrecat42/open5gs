@@ -378,6 +378,70 @@ static int parse_config(void)
     return OGS_OK;
 }
 
+static int parse_config_logger_only(void)
+{
+    yaml_document_t *document = NULL;
+    ogs_yaml_iter_t root_iter;
+
+    document = ogs_app()->document;
+    ogs_assert(document);
+
+    ogs_yaml_iter_init(&root_iter, document);
+    while (ogs_yaml_iter_next(&root_iter)) {
+        const char *root_key = ogs_yaml_iter_key(&root_iter);
+        ogs_assert(root_key);
+        if (!strcmp(root_key, "logger")) {
+            ogs_yaml_iter_t logger_iter;
+            ogs_yaml_iter_recurse(&root_iter, &logger_iter);
+            while (ogs_yaml_iter_next(&logger_iter)) {
+                const char *logger_key = ogs_yaml_iter_key(&logger_iter);
+                ogs_assert(logger_key);
+                parse_config_logger_file(&logger_iter, logger_key);
+                if (!strcmp(logger_key, "level")) {
+                    ogs_app()->logger.level =
+                        ogs_yaml_iter_value(&logger_iter);
+                } else if (!strcmp(logger_key, "domain")) {
+                    ogs_app()->logger.domain =
+                        ogs_yaml_iter_value(&logger_iter);
+                }
+            }
+        }
+    }
+
+    return OGS_OK;
+}
+
+int ogs_app_reload_logger(void)
+{
+    int rv;
+
+    if (ogs_app()->document) {
+        yaml_document_delete(ogs_app()->document);
+        free(ogs_app()->document);
+        ogs_app()->document = NULL;
+    }
+
+    rv = read_config();
+    if (rv != OGS_OK) return rv;
+
+    rv = parse_config_logger_only();
+    if (rv != OGS_OK) return rv;
+
+    rv = ogs_log_config_domain(
+            ogs_app()->logger.domain, ogs_app()->logger.level);
+    if (rv != OGS_OK) return rv;
+
+    ogs_log_set_timestamp(ogs_app()->logger_default.timestamp,
+                          ogs_app()->logger.timestamp);
+
+    if (ogs_app()->logger.level)
+        ogs_info("LOG-LEVEL (reloaded): '%s'", ogs_app()->logger.level);
+    if (ogs_app()->logger.domain)
+        ogs_info("LOG-DOMAIN (reloaded): '%s'", ogs_app()->logger.domain);
+
+    return OGS_OK;
+}
+
 void ogs_app_setup_log(void)
 {
     ogs_log_install_domain(&__ogs_app_domain, "app", ogs_core()->log.level);
