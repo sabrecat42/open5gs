@@ -26,9 +26,172 @@
 #include "gnb-info.h"
 #include "ue-info.h"
 
+#include <inttypes.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
 static ogs_thread_t *thread;
 static void amf_main(void *data);
 static int initialized = 0;
+
+typedef struct amf_fault_leak_s {
+    struct amf_fault_leak_s *next;
+    size_t size;
+    char data[];
+} amf_fault_leak_t;
+
+static struct {
+    bool parsed;
+    bool enabled;
+    bool active_logged;
+    int start_after_sec;
+    int cpu_burn_max_us;
+    size_t leak_bytes_per_event;
+    uint64_t event_count;
+    size_t leaked_bytes;
+    ogs_time_t process_started_at;
+    ogs_time_t last_log_at;
+    amf_fault_leak_t *leaks;
+} amf_fault;
+
+#define AMF_FAULT_RAMP_SECONDS 300
+#define AMF_FAULT_LOG_INTERVAL_SECONDS 10
+
+static bool amf_fault_env_enabled(const char *value)
+{
+    if (!value) return false;
+
+    return !strcasecmp(value, "1") ||
+           !strcasecmp(value, "true") ||
+           !strcasecmp(value, "yes") ||
+           !strcasecmp(value, "on");
+}
+
+static int amf_fault_env_int(const char *name, int default_value)
+{
+    char *value = ogs_env_get(name);
+    char *end = NULL;
+    long parsed;
+
+    if (!value || !*value)
+        return default_value;
+
+    parsed = strtol(value, &end, 10);
+    if (!end || *end != '\0' || parsed < 0 || parsed > INT_MAX) {
+        ogs_warn("Ignoring invalid %s=%s", name, value);
+        return default_value;
+    }
+
+    return (int)parsed;
+}
+
+static void amf_fault_parse_config(void)
+{
+    if (amf_fault.parsed)
+        return;
+
+    memset(&amf_fault, 0, sizeof(amf_fault));
+    amf_fault.parsed = true;
+    amf_fault.process_started_at = ogs_get_monotonic_time();
+    amf_fault.enabled = amf_fault_env_enabled(
+            ogs_env_get("AMF_FAULT_ENABLED"));
+
+    if (!amf_fault.enabled)
+        return;
+
+    amf_fault.start_after_sec =
+        amf_fault_env_int("AMF_FAULT_START_AFTER_SEC", 0);
+    amf_fault.cpu_burn_max_us =
+        amf_fault_env_int("AMF_FAULT_CPU_BURN_MAX_US", 50000);
+    amf_fault.leak_bytes_per_event =
+        (size_t)amf_fault_env_int(
+                "AMF_FAULT_LEAK_BYTES_PER_EVENT", 65536);
+
+    ogs_warn("AMF fault enabled: start_after_sec[%d] "
+            "cpu_burn_max_us[%d] leak_bytes_per_event[%zu] "
+            "ramp_seconds[%d]",
+            amf_fault.start_after_sec, amf_fault.cpu_burn_max_us,
+            amf_fault.leak_bytes_per_event, AMF_FAULT_RAMP_SECONDS);
+}
+
+static void amf_fault_leak_memory(size_t bytes)
+{
+    amf_fault_leak_t *leak = NULL;
+
+    if (!bytes)
+        return;
+
+    leak = malloc(sizeof(*leak) + bytes);
+    if (!leak) {
+        ogs_error("AMF fault memory allocation failed [%zu]", bytes);
+        return;
+    }
+
+    leak->size = bytes;
+    memset(leak->data, 0xa5, bytes);
+    leak->next = amf_fault.leaks;
+    amf_fault.leaks = leak;
+    amf_fault.leaked_bytes += bytes;
+}
+
+static void amf_fault_burn_cpu(int burn_us)
+{
+    volatile uint64_t spin = 0;
+    ogs_time_t end;
+
+    if (burn_us <= 0)
+        return;
+
+    end = ogs_get_monotonic_time() + burn_us;
+    while (ogs_get_monotonic_time() < end)
+        spin++;
+}
+
+static void amf_fault_apply(void)
+{
+    ogs_time_t now;
+    int elapsed_sec;
+    int active_sec;
+    int burn_us;
+
+    amf_fault_parse_config();
+    if (!amf_fault.enabled)
+        return;
+
+    now = ogs_get_monotonic_time();
+    elapsed_sec = (int)((now - amf_fault.process_started_at) /
+            OGS_USEC_PER_SEC);
+    if (elapsed_sec < amf_fault.start_after_sec)
+        return;
+
+    active_sec = elapsed_sec - amf_fault.start_after_sec;
+    burn_us = amf_fault.cpu_burn_max_us;
+    if (active_sec < AMF_FAULT_RAMP_SECONDS)
+        burn_us = (burn_us * active_sec) / AMF_FAULT_RAMP_SECONDS;
+
+    if (!amf_fault.active_logged) {
+        ogs_warn("AMF fault activated after [%d] seconds", elapsed_sec);
+        amf_fault.active_logged = true;
+    }
+
+    amf_fault.event_count++;
+    amf_fault_leak_memory(amf_fault.leak_bytes_per_event);
+    amf_fault_burn_cpu(burn_us);
+
+    if (!amf_fault.last_log_at ||
+        now - amf_fault.last_log_at >=
+            ogs_time_from_sec(AMF_FAULT_LOG_INTERVAL_SECONDS)) {
+        ogs_warn("AMF fault status: active_sec[%d] event_count[%" PRIu64 "] "
+                "cpu_burn_us[%d] leaked_bytes[%zu]",
+                active_sec, amf_fault.event_count,
+                burn_us, amf_fault.leaked_bytes);
+        amf_fault.last_log_at = now;
+    }
+}
 
 int amf_initialize(void)
 {
@@ -46,6 +209,8 @@ int amf_initialize(void)
     rv = ogs_log_config_domain(
             ogs_app()->logger.domain, ogs_app()->logger.level);
     if (rv != OGS_OK) return rv;
+
+    amf_fault_parse_config();
 
     rv = ogs_sbi_context_parse_config(APP_NAME, "nrf", "scp");
     if (rv != OGS_OK) return rv;
@@ -160,6 +325,7 @@ static void amf_main(void *data)
                 break;
 
             ogs_assert(e);
+            amf_fault_apply();
             ogs_fsm_dispatch(&amf_sm, e);
             ogs_event_free(e);
         }
