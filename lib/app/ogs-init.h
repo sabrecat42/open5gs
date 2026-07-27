@@ -35,6 +35,7 @@ void ogs_app_terminate(void);
 
 int ogs_app_config_read(void);
 void ogs_app_setup_log(void);
+int ogs_app_reload_log_level(void);
 
 #ifdef __cplusplus
 }

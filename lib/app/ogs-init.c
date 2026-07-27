@@ -21,7 +21,7 @@
 
 int __ogs_app_domain;
 
-static int read_config(void);
+static int read_config(yaml_document_t **document);
 static int parse_config(void);
 
 int ogs_app_initialize(
@@ -29,6 +29,7 @@ int ogs_app_initialize(
         const char *const argv[])
 {
     int rv, opt;
+    yaml_document_t *document = NULL;
     ogs_getopt_t options;
     struct {
         char *config_file;
@@ -83,8 +84,9 @@ int ogs_app_initialize(
     else
         ogs_app()->file = default_config;
 
-    rv = read_config();
+    rv = read_config(&document);
     if (rv != OGS_OK) return rv;
+    ogs_app()->document = document;
 
     rv = parse_config();
     if (rv != OGS_OK) return rv;
@@ -177,12 +179,13 @@ void ogs_app_terminate(void)
     ogs_core_terminate();
 }
 
-static int read_config(void)
+static int read_config(yaml_document_t **document)
 {
     FILE *file;
     yaml_parser_t parser;
-    yaml_document_t *document = NULL;
+    yaml_document_t *new_document = NULL;
 
+    ogs_assert(document);
     ogs_assert(ogs_app()->file);
 
     file = fopen(ogs_app()->file, "rb");
@@ -194,8 +197,8 @@ static int read_config(void)
     ogs_assert(yaml_parser_initialize(&parser));
     yaml_parser_set_input_file(&parser, file);
 
-    document = calloc(1, sizeof(yaml_document_t));
-    if (!yaml_parser_load(&parser, document)) {
+    new_document = calloc(1, sizeof(yaml_document_t));
+    if (!yaml_parser_load(&parser, new_document)) {
         ogs_fatal("Failed to parse configuration file '%s'", ogs_app()->file);
         switch (parser.error) {
         case YAML_MEMORY_ERROR:
@@ -241,13 +244,13 @@ static int read_config(void)
             break;
         }
 
-        free(document);
+        free(new_document);
         yaml_parser_delete(&parser);
         ogs_assert(!fclose(file));
         return OGS_ERROR;
     }
 
-    ogs_app()->document = document;
+    *document = new_document;
 
     yaml_parser_delete(&parser);
     ogs_assert(!fclose(file));
@@ -376,6 +379,67 @@ static int parse_config(void)
     if (rv != OGS_OK) return rv;
 
     return OGS_OK;
+}
+
+static int parse_config_log_level(
+        yaml_document_t *document, const char **domain, const char **level)
+{
+    ogs_yaml_iter_t root_iter;
+
+    ogs_assert(document);
+    ogs_assert(domain);
+    ogs_assert(level);
+
+    ogs_yaml_iter_init(&root_iter, document);
+    while (ogs_yaml_iter_next(&root_iter)) {
+        const char *root_key = ogs_yaml_iter_key(&root_iter);
+        ogs_assert(root_key);
+        if (!strcmp(root_key, "logger")) {
+            ogs_yaml_iter_t logger_iter;
+            ogs_yaml_iter_recurse(&root_iter, &logger_iter);
+            while (ogs_yaml_iter_next(&logger_iter)) {
+                const char *logger_key = ogs_yaml_iter_key(&logger_iter);
+                ogs_assert(logger_key);
+                if (!strcmp(logger_key, "level")) {
+                    *level = ogs_yaml_iter_value(&logger_iter);
+                } else if (!strcmp(logger_key, "domain")) {
+                    *domain = ogs_yaml_iter_value(&logger_iter);
+                }
+            }
+        }
+    }
+
+    return OGS_OK;
+}
+
+int ogs_app_reload_log_level(void)
+{
+    int rv = OGS_ERROR;
+    yaml_document_t *document = NULL;
+    const char *domain = ogs_app()->logger.domain;
+    const char *level = ogs_app()->logger.level;
+
+    rv = read_config(&document);
+    if (rv != OGS_OK) goto cleanup;
+
+    rv = parse_config_log_level(document, &domain, &level);
+    if (rv != OGS_OK) goto cleanup;
+
+    rv = ogs_log_config_domain(domain, level);
+    if (rv != OGS_OK) goto cleanup;
+
+    if (level)
+        ogs_info("LOG-LEVEL (reloaded): '%s'", level);
+    if (domain)
+        ogs_info("LOG-DOMAIN (reloaded): '%s'", domain);
+
+cleanup:
+    if (document) {
+        yaml_document_delete(document);
+        free(document);
+    }
+
+    return rv;
 }
 
 void ogs_app_setup_log(void)
